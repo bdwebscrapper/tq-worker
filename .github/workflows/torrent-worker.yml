@@ -1,0 +1,28 @@
+# Worker: started by the server when there is work. Logs are quiet (no names) and every run is deleted afterwards by cleanup.yml.
+name: torrent-worker
+on:
+  workflow_dispatch:
+concurrency:
+  group: torrent-worker
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install aria2
+        run: |
+          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
+          sudo apt-get install -y -qq --no-install-recommends aria2 >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends aria2 >/dev/null; }
+      - name: Run
+        env:
+          POS_URL: ${{ secrets.POS_URL }}
+          POS_WORKER_TOKEN: ${{ secrets.POS_WORKER_TOKEN }}
+          WORK_DIR: ${{ runner.temp }}/w
+          IDLE_EXIT_SECONDS: '20'
+          POLL_SECONDS: '5'
+          QUIET: '1'
+        run: node scripts/remoteWorker.mjs

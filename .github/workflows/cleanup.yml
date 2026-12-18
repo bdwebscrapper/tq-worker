@@ -1,0 +1,26 @@
+# Deletes every finished run (and its logs) of this repo's workflows after each worker run.
+name: cleanup
+on:
+  workflow_run:
+    workflows: [torrent-worker]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  actions: write
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete finished runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SELF: ${{ github.run_id }}
+        run: |
+          for page in 1 2 3 4 5; do
+            ids=$(gh api "repos/$REPO/actions/runs?status=completed&per_page=100&page=$page" --jq '.workflow_runs[].id')
+            [ -z "$ids" ] && break
+            for id in $ids; do [ "$id" = "$SELF" ] || gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null 2>&1 || true; done
+          done
+          echo done

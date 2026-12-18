@@ -1,0 +1,413 @@
+#!/usr/bin/env node
+// TuqTaq Torrent remote worker. Runs on a FREE machine that allows BitTorrent (Oracle Cloud Always Free VM, any VPS, a home PC).
+// It only makes outbound HTTPS calls to pos.tuqtaq.com, downloads with aria2c, and uploads straight to Google Drive.
+//   POS_URL=https://pos.tuqtaq.com POS_WORKER_TOKEN=tqw_... node remoteWorker.mjs
+// Needs: Node 22+, aria2c (apt install aria2). No npm packages. Not deployed to the cPanel host (scripts/ is excluded).
+// Env: POS_URL, POS_WORKER_TOKEN, WORK_DIR (default ./work), POLL_SECONDS (10), IDLE_EXIT_SECONDS (0 = run forever).
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+// .torrent parser from the POS app (same repo checkout); optional so the script still runs alone
+let parseTorrentBuffer = null;
+try { ({ parseTorrentBuffer } = await import('../lib/torrentBencode.js')); } catch {}
+
+const BASE = String(process.env.POS_URL || '').replace(/\/+$/, '');
+const TOKEN = String(process.env.POS_WORKER_TOKEN || '');
+const WORK = path.resolve(process.env.WORK_DIR || './work');
+const POLL_MS = Math.max(3, Number(process.env.POLL_SECONDS) || 10) * 1000;
+const IDLE_EXIT_MS = (Number(process.env.IDLE_EXIT_SECONDS) || 0) * 1000;
+const CHUNK = 16 * 1024 * 1024; // multiple of 256 KiB, as Drive requires
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+// QUIET=1 (public worker repo): logs never show torrent or file names; the details stay on pos.tuqtaq.com
+const QUIET = process.env.QUIET === '1';
+const priv = (s) => (QUIET ? '(hidden, see pos.tuqtaq.com)' : s);
+
+export async function api(route, body = {}, { fetchImpl = fetch } = {}) {
+  const res = await fetchImpl(`${BASE}/torrent/api/remote/${route}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(60000),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`${route}: HTTP ${res.status} ${j.error || ''}`.trim());
+  return j;
+}
+
+// ---- Google Drive (plain REST with the short-lived token the server hands out) ----
+const q = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+export class Drive {
+  constructor(jobId) { this.jobId = jobId; this.token = ''; this.rootId = ''; this.rootName = ''; this.cache = new Map(); }
+  async refresh(force = false) {
+    const r = await api('drive-token', { job_id: this.jobId, force });
+    this.token = r.access_token; this.rootId = r.root_folder_id || this.rootId; this.rootName = r.root_folder_name || this.rootName;
+  }
+  async req(url, opts = {}, tries = 6) {
+    for (let i = 1; ; i++) {
+      try {
+        const res = await fetch(url, { ...opts, headers: { authorization: `Bearer ${this.token}`, ...(opts.headers || {}) }, signal: AbortSignal.timeout(120000) });
+        if (res.status === 401 && i < tries) { await this.refresh(true); continue; }
+        if ((res.status === 429 || res.status >= 500) && i < tries) { await sleep(Math.min(15000, 500 * 2 ** i)); continue; }
+        return res;
+      } catch (e) { if (i >= tries) throw e; await sleep(Math.min(15000, 500 * 2 ** i)); }
+    }
+  }
+  async folder(name, parent) {
+    const key = parent + '/' + name;
+    if (this.cache.has(key)) return this.cache.get(key);
+    const qs = `name='${q(name)}' and mimeType='application/vnd.google-apps.folder' and '${q(parent)}' in parents and trashed=false`;
+    let r = await this.req(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qs)}&fields=files(id)&supportsAllDrives=true&includeItemsFromAllDrives=true`);
+    let j = await r.json();
+    let id = j.files?.[0]?.id;
+    if (!id) {
+      r = await this.req('https://www.googleapis.com/drive/v3/files?fields=id&supportsAllDrives=true', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [parent] }),
+      });
+      j = await r.json();
+      id = j.id;
+      if (!id) throw new Error('Drive folder create failed: ' + JSON.stringify(j).slice(0, 200));
+    }
+    this.cache.set(key, id);
+    return id;
+  }
+  async rename(id, name) {
+    const r = await this.req('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?supportsAllDrives=true&fields=id', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
+    if (!r.ok) throw new Error('rename HTTP ' + r.status);
+  }
+  async root() { if (!this.rootId) this.rootId = await this.folder(this.rootName, 'root'); return this.rootId; }
+  async path(segs) { let id = await this.root(); for (const s of segs) id = await this.folder(s, id); return id; }
+  async upload(file, name, parentId, onSent) {
+    const size = fs.statSync(file).size;
+    const init = await this.req('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id', {
+      method: 'POST', headers: { 'content-type': 'application/json; charset=UTF-8', 'x-upload-content-length': String(size) },
+      body: JSON.stringify({ name, parents: [parentId] }),
+    });
+    const session = init.headers.get('location');
+    if (!init.ok || !session) {
+      const txt = await init.text().catch(() => '');
+      const err = new Error(/storageQuotaExceeded/i.test(txt) ? 'Google Drive is full (storage quota exceeded). Free space or buy more, then press Resume.' : 'Drive upload start failed: HTTP ' + init.status);
+      err.fatal = /storageQuotaExceeded/i.test(txt);
+      throw err;
+    }
+    if (size === 0) { const r = await fetch(session, { method: 'PUT', headers: { 'content-length': '0' } }); return (await r.json()).id; }
+    const fh = await fs.promises.open(file, 'r');
+    try {
+      let sent = 0;
+      while (sent < size) {
+        const len = Math.min(CHUNK, size - sent);
+        const buf = Buffer.alloc(len);
+        await fh.read(buf, 0, len, sent);
+        let res;
+        for (let i = 1; ; i++) {
+          try {
+            res = await fetch(session, { method: 'PUT', headers: { 'content-length': String(len), 'content-range': `bytes ${sent}-${sent + len - 1}/${size}` }, body: buf, signal: AbortSignal.timeout(300000) });
+            if (res.status === 308 || res.ok) break;
+            if (res.status < 500 && res.status !== 429) {
+              const txt = await res.text().catch(() => '');
+              const quota = /storageQuotaExceeded/i.test(txt);
+              const err = new Error(quota ? 'Google Drive is full (storage quota exceeded). Free space or buy more, then press Resume.' : 'Drive chunk failed: HTTP ' + res.status);
+              err.fatal = quota;
+              if (!quota) { await sleep(Math.min(15000, 1000 * 2 ** i)); if (i >= 6) throw err; continue; }
+              throw err;
+            }
+          } catch (e) { if (e.fatal || i >= 6) throw e; }
+          await sleep(Math.min(15000, 1000 * 2 ** i));
+        }
+        sent += len;
+        onSent?.(sent, size);
+        if (res.ok) return (await res.json()).id;
+      }
+      throw new Error('Drive upload ended without a file id');
+    } finally { await fh.close(); }
+  }
+}
+
+// ---- aria2 ----
+export function parseReadout(text) {
+  // aria2c --human-readable=false prints: [#abc123 4096/10000(40%) CN:3 SD:1 DL:2048]
+  const all = [...String(text).matchAll(/\[#\w+ (\d+)\/(\d+)\((\d+)%\)(?: CN:(\d+))?(?: SD:(\d+))?(?: DL:(\d+))?/g)];
+  const m = all[all.length - 1];
+  return m ? { done: +m[1], total: +m[2], pct: +m[3], peers: +(m[4] || 0), rate: +(m[6] || 0) } : null;
+}
+
+export function walk(dir, base = dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return walk(p, base);
+    if (e.name.endsWith('.aria2') || e.name === '.job.torrent' || (dir === base && /^[0-9a-f]{40}\.torrent$/i.test(e.name))) return [];
+    return [{ abs: p, rel: path.relative(base, p).split(path.sep).join('/'), size: fs.statSync(p).size }];
+  });
+}
+
+// Dhaka local time for folder names and the info file
+export function bdTime(iso) {
+  return new Date(iso).toLocaleString('sv-SE', { timeZone: 'Asia/Dhaka', hour12: false }).slice(0, 16);
+}
+export function folderLabel(name, startIso, endIso) {
+  const a = bdTime(startIso), b = bdTime(endIso);
+  const end = a.slice(0, 10) === b.slice(0, 10) ? b.slice(11) : b;
+  return String(name).replace(/[\/\\]/g, '_') + ' [DL ' + a + ' to ' + end + ' BD]';
+}
+const fmtB = (n) => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; n = Number(n) || 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + u[i]; };
+
+// Torrent details from the .torrent (uploaded file, or the metadata aria2 saved for a magnet)
+export function torrentDetails(dir, job) {
+  let buf = null;
+  try {
+    const own = path.join(dir, '.job.torrent');
+    if (fs.existsSync(own)) buf = fs.readFileSync(own);
+    else {
+      const meta = fs.readdirSync(dir).find((n) => /^[0-9a-f]{40}\.torrent$/i.test(n));
+      if (meta) buf = fs.readFileSync(path.join(dir, meta));
+    }
+  } catch {}
+  const d = { source_type: job.source_type };
+  if (job.source_type === 'magnet') {
+    const m = /xt=urn:btih:([0-9a-z]+)/i.exec(job.source_uri || '');
+    if (m) d.info_hash = m[1].toLowerCase();
+  }
+  if (!buf || !parseTorrentBuffer) return d;
+  try {
+    const t = parseTorrentBuffer(buf);
+    Object.assign(d, {
+      name: t.name, info_hash: t.infoHash, total_bytes: t.totalLength, piece_length: t.pieceLength, piece_count: t.pieceCount,
+      file_count: (t.files || []).length, private: t.isPrivate, trackers: (t.trackers || []).slice(0, 15),
+      web_seeds: (t.webSeeds || []).length, comment: String(t.comment || '').slice(0, 500),
+    });
+  } catch {}
+  return d;
+}
+
+export function infoText(d) {
+  const L = [
+    'TuqTaq Torrent Hub - download record', '',
+    'Name:           ' + (d.name || ''),
+    'Info hash:      ' + (d.info_hash || ''),
+    'Source:         ' + (d.source_type || ''),
+    'Size:           ' + fmtB(d.total_bytes) + ' (' + (d.total_bytes || 0) + ' bytes)',
+    'Files:          ' + (d.file_count || 0),
+    'Pieces:         ' + (d.piece_count || 0) + ' x ' + fmtB(d.piece_length),
+    'Private:        ' + (d.private ? 'yes' : 'no'),
+    'Started (BD):   ' + bdTime(d.started_at) + '   (' + d.started_at + ')',
+    'Finished (BD):  ' + bdTime(d.finished_at) + '   (' + d.finished_at + ')',
+    'Duration:       ' + Math.round((d.duration_s || 0) / 60) + ' min',
+    'Average speed:  ' + fmtB(d.avg_bytes_per_s) + '/s',
+    'Peak peers:     ' + (d.peak_peers || 0),
+    'Seeding:        none - the torrent was closed as soon as the download finished',
+    'Worker run:     ' + (d.run_url || ''),
+  ];
+  if (d.comment) L.push('Comment:        ' + d.comment);
+  if (d.trackers && d.trackers.length) L.push('', 'Trackers:', ...d.trackers.map((t) => '  ' + t));
+  return L.join('\n') + '\n';
+}
+
+// ---- big torrents (200-300 GB) ----
+// The runner disk is small (tens of GB) and a run lasts at most ~6 h, so a big torrent is done in BATCHES of files: download a batch with
+// aria2 --select-file, upload each file to Drive, delete it, next batch. When the run's time is nearly used up the job goes back to the queue
+// ("partial") and the next run continues with the files that are not yet in Drive. One file must fit on the disk.
+const GB = 1024 ** 3;
+const SOFT_STOP_MS = 285 * 60 * 1000; // do not start a new batch after this
+const HARD_STOP_MS = 330 * 60 * 1000; // kill aria2 here (the workflow limit is 350 min)
+const RUN_START = Date.now();
+
+export function planBatches(files, budget) {
+  const batches = [];
+  let cur = [], sum = 0;
+  for (const f of files) {
+    if (cur.length && sum + f.length > budget) { batches.push(cur); cur = []; sum = 0; }
+    cur.push(f); sum += f.length;
+  }
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
+const ARIA_BASE = ['--seed-time=0', '--seed-ratio=0.0', '--max-upload-limit=1K', '--max-overall-upload-limit=1K', '--file-allocation=none',
+  '--summary-interval=3', '--human-readable=false', '--console-log-level=warn', '--bt-stop-timeout=1800', '--enable-dht=true', '--bt-enable-lpd=true',
+  '--auto-file-renaming=false', '--allow-overwrite=true'];
+
+function runAria(args, { onData, shouldKill }) {
+  return new Promise((resolve) => {
+    const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let tail = '';
+    const feed = (d) => { const t = String(d); tail = (tail + t).slice(-4000); onData?.(t); };
+    child.stdout.on('data', feed); child.stderr.on('data', feed);
+    const timer = setInterval(() => { if (shouldKill?.()) child.kill('SIGTERM'); }, 3000);
+    child.on('close', (code) => { clearInterval(timer); resolve({ code, tail }); });
+  });
+}
+
+async function getTorrentFile(job, dir) {
+  const tp = path.join(dir, '.job.torrent');
+  if (fs.existsSync(tp)) return tp;
+  if (job.source_type === 'torrent_file') { fs.writeFileSync(tp, Buffer.from(job.torrent_b64, 'base64')); return tp; }
+  if (job.source_type === 'torrent_url') {
+    const r = await fetch(job.source_uri, { signal: AbortSignal.timeout(60000) });
+    if (!r.ok) throw new Error('Could not fetch the .torrent URL (HTTP ' + r.status + ')');
+    fs.writeFileSync(tp, Buffer.from(await r.arrayBuffer()));
+    return tp;
+  }
+  // magnet: fetch only the metadata first
+  const r = await runAria(['--dir=' + dir, '--bt-metadata-only=true', '--bt-save-metadata=true', '--bt-stop-timeout=600', '--enable-dht=true', '--bt-enable-lpd=true', '--seed-time=0', '--console-log-level=warn', job.source_uri], {});
+  const meta = fs.existsSync(dir) && fs.readdirSync(dir).find((n) => /^[0-9a-f]{40}\.torrent$/i.test(n));
+  if (!meta) throw new Error('Could not get the torrent metadata from peers (' + r.tail.replace(/\s+/g, ' ').slice(-200) + ')');
+  fs.renameSync(path.join(dir, meta), tp);
+  return tp;
+}
+
+function cleanDir(dir) {
+  for (const n of fs.readdirSync(dir)) if (n !== '.job.torrent') fs.rmSync(path.join(dir, n), { recursive: true, force: true });
+}
+
+async function runJob(job) {
+  const dir = path.join(WORK, job.id);
+  fs.mkdirSync(dir, { recursive: true });
+  let aborted = false, last = { done: 0, total: 0, pct: 0, peers: 0, rate: 0 }, peakPeers = 0;
+  const startedAt = job.started_at || new Date().toISOString();
+  let result = 'ok';
+  try {
+    if (!parseTorrentBuffer) throw new Error('Worker needs pos/lib/torrentBencode.js next to it');
+    const tp = await getTorrentFile(job, dir);
+    const t = parseTorrentBuffer(fs.readFileSync(tp));
+    const all = (t.files || []).filter((f) => !/(^|\/)_____padding_file/.test(f.path) && !/(^|\/)\.pad\//.test(f.path));
+    const total = all.reduce((s, f) => s + f.length, 0);
+    const done = new Set(job.done_paths || []);
+    const todo = all.filter((f) => !done.has(f.path));
+    const doneBytes0 = all.filter((f) => done.has(f.path)).reduce((s, f) => s + f.length, 0);
+    const top = all.length ? all[0].path.split('/')[0] : t.name;
+    const st = fs.statfsSync(dir);
+    const free = st.bavail * st.bsize;
+    const budget = Math.max(1 * GB, Math.floor(free * 0.8) - 1 * GB);
+    const biggest = todo.reduce((m, f) => (f.length > m.length ? f : m), { length: 0, path: '' });
+    log('job', job.id, all.length, 'files,', fmtB(total), 'total,', todo.length, 'to do, batch budget', fmtB(budget), 'of', fmtB(free), 'free');
+    if (biggest.length > budget) throw new Error('File "' + biggest.path + '" is ' + fmtB(biggest.length) + ' but the runner disk only allows ' + fmtB(budget) + ' per file. Download it with a bigger runner or split it.');
+    const rep = async (extra = {}) => {
+      const r = await api('progress', { job_id: job.id, phase: 'downloading', started_at: startedAt, name: t.name, total_bytes: total, downloaded_bytes: extra.downloaded_bytes ?? 0, rate: last.rate, peers: last.peers, pct: extra.pct ?? 0, ...extra });
+      if (r.abort) aborted = true;
+    };
+    await api('files', { job_id: job.id, name: t.name, started_at: startedAt, finished_at: '', details: {}, files: all.map((f) => ({ path: f.path, size: f.length })) });
+
+    const drive = new Drive(job.id);
+    await drive.refresh();
+    const label = job.folder_label || (String(top).replace(/[\/\\]/g, '_') + ' [DL ' + bdTime(startedAt) + ' BD]');
+    const folderId = job.folder_id && job.folder_label ? job.folder_id : await drive.path([label]);
+    if (!job.folder_label) await api('folder', { job_id: job.id, folder_id: folderId, label });
+    drive.cache.set((await drive.root()) + '/' + label, folderId);
+
+    let doneBytes = doneBytes0, dlSeconds = 0, dlBytes = 0, failed = 0;
+    const batches = planBatches(todo, budget);
+    for (let bi = 0; bi < batches.length; bi++) {
+      const batch = batches[bi];
+      const bytes = batch.reduce((s, f) => s + f.length, 0);
+      const elapsed = Date.now() - RUN_START;
+      const rate = dlBytes > 0 ? dlBytes / dlSeconds : 0;
+      const estMs = rate ? (bytes / rate) * 2 * 1000 : 0; // download + upload
+      if (elapsed > SOFT_STOP_MS || (estMs && elapsed + estMs * 1.2 > HARD_STOP_MS)) { result = 'partial'; break; }
+      log('job', job.id, 'batch', bi + 1 + '/' + batches.length, batch.length, 'files', fmtB(bytes));
+      const t0 = Date.now();
+      last = { done: 0, total: bytes, pct: 0, peers: 0, rate: 0 };
+      const args = ['--dir=' + dir, ...ARIA_BASE, '--bt-save-metadata=false', '--select-file=' + batch.map((f) => f.index + 1).join(','), tp];
+      const tick = setInterval(() => {
+        const disk = dirBytes(dir);
+        if (disk > last.done) last = { ...last, done: disk };
+        rep({ downloaded_bytes: Math.min(total, doneBytes + last.done), pct: total ? Math.min(99, Math.floor(((doneBytes + last.done) / total) * 100)) : 0 }).catch((e) => log('progress error', e.message));
+      }, 5000);
+      let ar;
+      try {
+        ar = await runAria(args, {
+          onData: (x) => { const p = parseReadout(x); if (p) { last = { ...p, total: bytes }; peakPeers = Math.max(peakPeers, p.peers); } },
+          shouldKill: () => aborted || Date.now() - RUN_START > HARD_STOP_MS,
+        });
+      } finally { clearInterval(tick); }
+      if (aborted) { log('job', job.id, 'aborted by server'); return 'aborted'; }
+      if (ar.code !== 0) {
+        if (Date.now() - RUN_START > HARD_STOP_MS) { result = 'partial'; cleanDir(dir); break; }
+        throw new Error('aria2 exited with code ' + ar.code + ': ' + ar.tail.replace(/\s+/g, ' ').slice(-300));
+      }
+      dlSeconds += (Date.now() - t0) / 1000; dlBytes += bytes;
+      log('job', job.id, 'batch downloaded, torrent closed for this batch');
+      for (const f of batch) {
+        const abs = path.join(dir, ...f.path.split('/'));
+        const inner = f.path.startsWith(top + '/') ? f.path.slice(top.length + 1) : f.path;
+        const segs = inner.split('/');
+        try {
+          if (!fs.existsSync(abs)) throw new Error('file missing after download');
+          await drive.refresh();
+          const parent = await drive.path([label, ...segs.slice(0, -1)]);
+          let lastRep = 0;
+          const id = await drive.upload(abs, segs[segs.length - 1], parent, (sent) => {
+            if (Date.now() - lastRep < 3000) return; lastRep = Date.now();
+            api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + f.length), pct: 100, uploaded_bytes: doneBytes + sent }).catch(() => {});
+          });
+          doneBytes += f.length;
+          const r = await api('file-done', { job_id: job.id, path: f.path, drive_file_id: id });
+          if (r.abort) { log('job', job.id, 'aborted during upload'); return 'aborted'; }
+        } catch (e) {
+          failed++;
+          log('upload failed', priv(f.path + ' ' + e.message));
+          await api('file-done', { job_id: job.id, path: f.path, error: e.message }).catch(() => {});
+          if (e.fatal) throw e;
+        }
+      }
+      cleanDir(dir);
+    }
+
+    if (result === 'partial') {
+      await api('partial', { job_id: job.id, message: 'Run time/disk budget used up at ' + fmtB(doneBytes) + ' of ' + fmtB(total) + '; the next run continues' });
+      log('job', job.id, 'partial: continues in the next run');
+      return 'partial';
+    }
+    const finishedAt = new Date().toISOString();
+    const durS = Math.max(1, (Date.parse(finishedAt) - Date.parse(startedAt)) / 1000);
+    const runUrl = process.env.GITHUB_RUN_ID ? (process.env.GITHUB_SERVER_URL + '/' + process.env.GITHUB_REPOSITORY + '/actions/runs/' + process.env.GITHUB_RUN_ID) : '';
+    const details = {
+      ...torrentDetails(dir, job), name: t.name, info_hash: t.infoHash, total_bytes: total, file_count: all.length, piece_length: t.pieceLength, piece_count: t.pieceCount,
+      private: t.isPrivate, trackers: (t.trackers || []).slice(0, 15), comment: String(t.comment || '').slice(0, 500),
+      started_at: startedAt, finished_at: finishedAt, duration_s: Math.round(durS), avg_bytes_per_s: Math.round(total / durS),
+      peak_peers: peakPeers, seeding: 'none', run_url: runUrl, drive_folder_name: folderLabel(top, startedAt, finishedAt),
+    };
+    await api('files', { job_id: job.id, name: t.name, started_at: startedAt, finished_at: finishedAt, details, files: all.map((f) => ({ path: f.path, size: f.length })) });
+    if (!failed) {
+      const infoFile = path.join(WORK, job.id + '-info.txt');
+      fs.writeFileSync(infoFile, infoText(details));
+      await drive.upload(infoFile, '_download-info.txt', folderId).catch((e) => log('info file upload failed', e.message));
+      fs.rmSync(infoFile, { force: true });
+      await drive.rename(folderId, details.drive_folder_name).catch((e) => log('folder rename failed', e.message));
+    }
+    await api('complete', failed ? { job_id: job.id, ok: false, error: failed + ' file(s) failed to upload to Drive (press Resume to retry them)' } : { job_id: job.id, ok: true, drive_folder_id: folderId });
+    log('job', job.id, failed ? 'finished with errors' : 'done');
+    return 'ok';
+  } catch (e) {
+    log('job', job.id, 'failed:', priv(e.message));
+    await api('complete', { job_id: job.id, ok: false, error: e.message }).catch(() => {});
+    return 'failed';
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+export function dirBytes(dir) {
+  try { return walk(dir).reduce((s, f) => s + f.size, 0); } catch { return 0; }
+}
+
+async function main() {
+  if (!BASE) { console.error('Set POS_URL'); process.exit(2); }
+  if (!TOKEN) { console.error('Set POS_WORKER_TOKEN (generate it on pos.tuqtaq.com/torrent > Remote worker).'); process.exit(2); }
+  fs.mkdirSync(WORK, { recursive: true });
+  log('remote worker up, polling', BASE);
+  try { const st = fs.statfsSync(WORK); log('disk free in work folder:', fmtB(st.bavail * st.bsize), 'of', fmtB(st.blocks * st.bsize)); } catch {}
+  let idleSince = Date.now();
+  while (true) {
+    try {
+      const r = await api('claim');
+      if (r.job) { idleSince = Date.now(); const out = await runJob(r.job); if (out === 'partial') { log('run budget used up, exiting so the next run continues'); return; } continue; }
+    } catch (e) { log('claim error:', priv(e.message)); }
+    if (IDLE_EXIT_MS && Date.now() - idleSince > IDLE_EXIT_MS) { log('idle, exiting'); return; }
+    await sleep(POLL_MS);
+  }
+}
+
+if (import.meta.url === 'file://' + process.argv[1]) main();

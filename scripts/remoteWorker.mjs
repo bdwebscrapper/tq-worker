@@ -7,7 +7,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 // .torrent parser from the POS app (same repo checkout); optional so the script still runs alone
 let parseTorrentBuffer = null;
@@ -84,8 +85,7 @@ export class Drive {
   }
   async root() { if (!this.rootId) this.rootId = await this.folder(this.rootName, 'root'); return this.rootId; }
   async path(segs) { let id = await this.root(); for (const s of segs) id = await this.folder(s, id); return id; }
-  async upload(file, name, parentId, onSent) {
-    const size = fs.statSync(file).size;
+  async startSession(name, parentId, size) {
     const init = await this.req('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id', {
       method: 'POST', headers: { 'content-type': 'application/json; charset=UTF-8', 'x-upload-content-length': String(size) },
       body: JSON.stringify({ name, parents: [parentId] }),
@@ -97,6 +97,33 @@ export class Drive {
       err.fatal = /storageQuotaExceeded/i.test(txt);
       throw err;
     }
+    return session;
+  }
+  // where a resumable session stands: {offset} or {id} when finished, null when the session is gone
+  async sessionStatus(session, size) {
+    const r = await fetch(session, { method: 'PUT', headers: { 'content-length': '0', 'content-range': 'bytes */' + size }, signal: AbortSignal.timeout(60000) });
+    if (r.status === 308) { const m = /bytes=0-(\d+)/.exec(r.headers.get('range') || ''); return { offset: m ? Number(m[1]) + 1 : 0 }; }
+    if (r.ok) return { id: (await r.json()).id };
+    return null;
+  }
+  // one chunk of a resumable session; returns the file id on the last chunk
+  async putChunk(session, buf, start, size) {
+    for (let i = 1; ; i++) {
+      let res;
+      try {
+        res = await fetch(session, { method: 'PUT', headers: { 'content-length': String(buf.length), 'content-range': `bytes ${start}-${start + buf.length - 1}/${size}` }, body: buf, signal: AbortSignal.timeout(600000) });
+        if (res.status === 308) return null;
+        if (res.ok) return (await res.json()).id;
+        const txt = await res.text().catch(() => '');
+        if (/storageQuotaExceeded/i.test(txt)) { const e = new Error('Google Drive is full (storage quota exceeded). Free space or buy more, then press Resume.'); e.fatal = true; throw e; }
+        if (i >= 8) throw new Error('Drive chunk failed: HTTP ' + res.status);
+      } catch (e) { if (e.fatal || i >= 8) throw e; }
+      await sleep(Math.min(30000, 1000 * 2 ** i));
+    }
+  }
+  async upload(file, name, parentId, onSent) {
+    const size = fs.statSync(file).size;
+    const session = await this.startSession(name, parentId, size);
     if (size === 0) { const r = await fetch(session, { method: 'PUT', headers: { 'content-length': '0' } }); return (await r.json()).id; }
     const fh = await fs.promises.open(file, 'r');
     try {
@@ -212,7 +239,7 @@ export function infoText(d) {
 // ---- big torrents (200-300 GB) ----
 // The runner disk is small (tens of GB) and a run lasts at most ~6 h, so a big torrent is done in BATCHES of files: download a batch with
 // aria2 --select-file, upload each file to Drive, delete it, next batch. When the run's time is nearly used up the job goes back to the queue
-// ("partial") and the next run continues with the files that are not yet in Drive. One file must fit on the disk.
+// ("partial") and the next run continues with the files that are not yet in Drive. A file bigger than the disk is streamed (streamBig).
 const GB = 1024 ** 3;
 const SOFT_STOP_MS = 285 * 60 * 1000; // do not start a new batch after this
 const HARD_STOP_MS = 330 * 60 * 1000; // kill aria2 here (the workflow limit is 350 min)
@@ -292,7 +319,9 @@ async function runJob(job) {
     const budget = Math.max(1 * GB, Math.floor(free * (smallShare > 0.1 ? 0.45 : 0.8)) - 1 * GB);
     const biggest = todo.reduce((m, f) => (f.length > m.length ? f : m), { length: 0, path: '' });
     log('job', job.id, all.length, 'files,', fmtB(total), 'total,', todo.length, 'to do, batch budget', fmtB(budget), 'of', fmtB(free), 'free');
-    if (biggest.length > budget) throw new Error('File "' + biggest.path + '" is ' + fmtB(biggest.length) + ' but the runner disk only allows ' + fmtB(budget) + ' per file. Download it with a bigger runner or split it.');
+    // files bigger than the disk budget are STREAMED (in order, uploaded and freed as they arrive) after the normal batches
+    const huge = todo.filter((f) => f.length > budget);
+    if (huge.length) log('job', job.id, huge.length, 'file(s) bigger than the disk, largest', fmtB(biggest.length), ': streaming mode');
     const rep = async (extra = {}) => {
       const r = await api('progress', { job_id: job.id, phase: 'downloading', started_at: startedAt, name: t.name, total_bytes: total, downloaded_bytes: extra.downloaded_bytes ?? 0, rate: last.rate, peers: last.peers, pct: extra.pct ?? 0, ...extra });
       if (r.abort) aborted = true;
@@ -307,7 +336,7 @@ async function runJob(job) {
     drive.cache.set((await drive.root()) + '/' + label, folderId);
 
     let doneBytes = doneBytes0, dlSeconds = 0, dlBytes = 0, failed = 0;
-    const batches = planBatches(todo, budget);
+    const batches = planBatches(todo.filter((f) => f.length <= budget), budget);
     for (let bi = 0; bi < batches.length; bi++) {
       const batch = batches[bi];
       const bytes = batch.reduce((s, f) => s + f.length, 0);
@@ -423,6 +452,19 @@ async function runJob(job) {
       cleanDir(dir);
     }
 
+    for (const f of huge) {
+      if (result === 'partial') break;
+      if (Date.now() - RUN_START > SOFT_STOP_MS) { result = 'partial'; break; }
+      const innerOf = (x) => (x.path.startsWith(top + '/') ? x.path.slice(top.length + 1) : x.path);
+      const segs = innerOf(f).split('/');
+      const parent = await drive.path([label, ...segs.slice(0, -1)]);
+      const out = await streamBig({ job, dir, tp, f, name: segs[segs.length - 1], parent, drive, budget, total, doneBytes, tName: t.name, isAborted: () => aborted, setAborted: () => { aborted = true; }, onPeers: (n) => { peakPeers = Math.max(peakPeers, n); } });
+      if (out === 'aborted') { log('job', job.id, 'aborted during stream'); return 'aborted'; }
+      if (out === 'partial') { result = 'partial'; break; }
+      doneBytes += f.length;
+      cleanDir(dir);
+    }
+
     if (result === 'partial') {
       await api('partial', { job_id: job.id, message: 'Run time/disk budget used up at ' + fmtB(doneBytes) + ' of ' + fmtB(total) + '; the next run continues' });
       log('job', job.id, 'partial: continues in the next run');
@@ -456,6 +498,84 @@ async function runJob(job) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+// ---- one file bigger than the runner disk: libtorrent fetches it IN ORDER inside a moving window (bigStream.py), the finished front is
+// uploaded to one Drive resumable session and its disk blocks are freed (fallocate --punch-hole), so disk use stays at about one window.
+// The Drive session and offset are kept on the server (stream-state), so the next run continues where this one stopped.
+const STREAM_CHUNK = 64 * 1024 * 1024; // multiple of 256 KiB
+function ensureLibtorrent() {
+  const ok = () => spawnSyncOk('python3', ['-c', 'import libtorrent']);
+  if (ok()) return;
+  log('installing libtorrent');
+  spawnSyncOk('sudo', ['-n', 'apt-get', 'install', '-y', '-q', 'python3-libtorrent']);
+  if (ok()) return;
+  spawnSyncOk('python3', ['-m', 'pip', 'install', '-q', '--user', '--break-system-packages', 'libtorrent']);
+  if (!ok()) throw new Error('libtorrent (python3) is needed for files bigger than the disk and could not be installed');
+}
+function spawnSyncOk(cmd, args) {
+  try { return spawnSync(cmd, args, { stdio: 'ignore', timeout: 600000 }).status === 0; } catch { return false; }
+}
+
+export async function streamBig({ job, dir, tp, f, name, parent, drive, budget, total, doneBytes, tName, isAborted, setAborted, onPeers }) {
+  ensureLibtorrent();
+  await drive.refresh();
+  let st = (job.streams || {})[f.path] || null;
+  let session = st && st.session, offset = 0;
+  if (session) {
+    const s = await drive.sessionStatus(session, f.length).catch(() => null);
+    if (s && s.id) { await api('file-done', { job_id: job.id, path: f.path, drive_file_id: s.id }); await api('stream-state', { job_id: job.id, path: f.path, clear: true }); return 'ok'; }
+    if (s) offset = s.offset; else session = '';
+  }
+  if (!session) { session = await drive.startSession(name, parent, f.length); offset = 0; }
+  const save = () => api('stream-state', { job_id: job.id, path: f.path, session, offset, size: f.length }).then((r) => { if (r.abort) setAborted(); });
+  await save();
+  log('job', job.id, 'streaming big file from', fmtB(offset), 'of', fmtB(f.length));
+  const windowBytes = Math.max(512 * 1024 * 1024, Math.min(Math.floor(budget * 0.7), 24 * GB));
+  const py = spawn('python3', [fileURLToPath(new URL('./bigStream.py', import.meta.url)), tp, dir, String(f.index), String(offset), String(windowBytes)], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let frontier = offset, rate = 0, peers = 0, exited = false, errTail = '', buf = '';
+  py.stdout.on('data', (d) => {
+    buf += d; const lines = buf.split('\n'); buf = lines.pop();
+    for (const l of lines) { try { const j = JSON.parse(l); frontier = Math.max(frontier, j.frontier); rate = j.rate; peers = j.peers; onPeers(peers); } catch {} }
+  });
+  py.stderr.on('data', (d) => { errTail = (errTail + d).slice(-1000); });
+  py.on('close', () => { exited = true; });
+  const abs = path.join(dir, ...f.path.split('/'));
+  let upRate = 0, lastSave = offset;
+  const tick = setInterval(() => {
+    api('progress', { job_id: job.id, phase: 'downloading', name: tName, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + frontier), rate, peers,
+      pct: total ? Math.min(99, Math.floor(((doneBytes + frontier) / total) * 100)) : 0, uploaded_bytes: Math.min(total, doneBytes + offset), upload_rate: upRate })
+      .then((r) => { if (r.abort) setAborted(); }).catch(() => {});
+  }, 2000);
+  const stop = () => { try { py.stdin.write('Q\n'); } catch {} setTimeout(() => py.kill('SIGKILL'), 5000); };
+  try {
+    await api('progress', { job_id: job.id, phase: 'downloading', name: tName, total_bytes: total, downloaded_bytes: doneBytes + offset, pct: 0, message: 'Streaming ' + fmtB(f.length) + ' file in order to Drive (bigger than the runner disk), from ' + fmtB(offset) }).catch(() => {});
+    while (offset < f.length) {
+      if (isAborted()) { stop(); return 'aborted'; }
+      if (Date.now() - RUN_START > HARD_STOP_MS - 10 * 60 * 1000) { stop(); await save().catch(() => {}); return 'partial'; }
+      if (exited) throw new Error('stream helper stopped: ' + errTail.replace(/\s+/g, ' ').slice(-300));
+      const ready = frontier - offset;
+      if (ready < STREAM_CHUNK && frontier < f.length) { await sleep(1000); continue; }
+      const len = Math.min(STREAM_CHUNK, f.length - offset);
+      const chunk = Buffer.alloc(len);
+      const fh = await fs.promises.open(abs, 'r');
+      try { await fh.read(chunk, 0, len, offset); } finally { await fh.close(); }
+      const t0 = Date.now();
+      await drive.refresh();
+      const id = await drive.putChunk(session, chunk, offset, f.length);
+      upRate = Math.round(len / Math.max(0.2, (Date.now() - t0) / 1000));
+      spawnSyncOk('fallocate', ['--punch-hole', '--keep-size', '--offset', String(offset), '--length', String(len), abs]);
+      offset += len;
+      try { py.stdin.write('U ' + offset + '\n'); } catch {}
+      if (id) {
+        await api('file-done', { job_id: job.id, path: f.path, drive_file_id: id });
+        await api('stream-state', { job_id: job.id, path: f.path, clear: true }).catch(() => {});
+        return 'ok';
+      }
+      if (offset - lastSave >= GB) { lastSave = offset; await save().catch(() => {}); }
+    }
+    return 'ok';
+  } finally { clearInterval(tick); stop(); }
+}
+
 export function dirBytes(dir) {
   try { return walk(dir).reduce((s, f) => s + f.size, 0); } catch { return 0; }
 }

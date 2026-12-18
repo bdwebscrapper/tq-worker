@@ -1,9 +1,9 @@
 # Worker: started by the server when there is work. Logs are quiet (no names) and every run is deleted afterwards by cleanup.yml.
-name: torrent-worker
+name: t_worke
 on:
   workflow_dispatch:
 concurrency:
-  group: torrent-worker
+  group: t_worke
   cancel-in-progress: false
 permissions:
   contents: read

@@ -43,6 +43,9 @@ const q = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 export class Drive {
   constructor(jobId) { this.jobId = jobId; this.token = ''; this.rootId = ''; this.rootName = ''; this.cache = new Map(); }
   async refresh(force = false) {
+    // a Drive token lasts an hour: only ask the server again after 40 minutes (or after a 401)
+    if (!force && this.token && Date.now() - (this.tokenAt || 0) < 40 * 60 * 1000) return;
+    this.tokenAt = Date.now();
     const r = await api('drive-token', { job_id: this.jobId, force });
     this.token = r.access_token; this.rootId = r.root_folder_id || this.rootId; this.rootName = r.root_folder_name || this.rootName;
   }
@@ -214,6 +217,9 @@ const GB = 1024 ** 3;
 const SOFT_STOP_MS = 285 * 60 * 1000; // do not start a new batch after this
 const HARD_STOP_MS = 330 * 60 * 1000; // kill aria2 here (the workflow limit is 350 min)
 const RUN_START = Date.now();
+const SMALL_FILE = 5 * 1024 * 1024;   // files under 5 MB count as "small"
+const ZIP_MIN_FILES = 200;            // a batch with this many small files packs them into one zip
+const UPLOAD_PARALLEL = 6;            // other files upload 6 at a time
 
 export function planBatches(files, budget) {
   const batches = [];
@@ -281,7 +287,9 @@ async function runJob(job) {
     const top = all.length ? all[0].path.split('/')[0] : t.name;
     const st = fs.statfsSync(dir);
     const free = st.bavail * st.bsize;
-    const budget = Math.max(1 * GB, Math.floor(free * 0.8) - 1 * GB);
+    const smallShare = all.filter((f) => f.length < SMALL_FILE).length >= ZIP_MIN_FILES
+      ? all.filter((f) => f.length < SMALL_FILE).reduce((x, f) => x + f.length, 0) / Math.max(1, total) : 0;
+    const budget = Math.max(1 * GB, Math.floor(free * (smallShare > 0.1 ? 0.45 : 0.8)) - 1 * GB);
     const biggest = todo.reduce((m, f) => (f.length > m.length ? f : m), { length: 0, path: '' });
     log('job', job.id, all.length, 'files,', fmtB(total), 'total,', todo.length, 'to do, batch budget', fmtB(budget), 'of', fmtB(free), 'free');
     if (biggest.length > budget) throw new Error('File "' + biggest.path + '" is ' + fmtB(biggest.length) + ' but the runner disk only allows ' + fmtB(budget) + ' per file. Download it with a bigger runner or split it.');
@@ -336,32 +344,82 @@ async function runJob(job) {
       }
       dlSeconds += (Date.now() - t0) / 1000; dlBytes += bytes;
       log('job', job.id, 'batch downloaded, torrent closed for this batch');
-      for (const f of batch) {
-        const abs = path.join(dir, ...f.path.split('/'));
-        const inner = f.path.startsWith(top + '/') ? f.path.slice(top.length + 1) : f.path;
-        const segs = inner.split('/');
-        try {
-          if (!fs.existsSync(abs)) throw new Error('file missing after download');
-          await drive.refresh();
-          const parent = await drive.path([label, ...segs.slice(0, -1)]);
-          let lastRep = 0, lastSent = 0;
-          const id = await drive.upload(abs, segs[segs.length - 1], parent, (sent) => {
-            const nowMs = Date.now();
-            if (nowMs - lastRep < 2000) return;
-            const upRate = lastRep ? Math.round((sent - lastSent) / ((nowMs - lastRep) / 1000)) : 0;
-            lastRep = nowMs; lastSent = sent;
-            api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + f.length), pct: total ? Math.floor(((doneBytes + f.length) / total) * 100) : 100, uploaded_bytes: doneBytes + sent, upload_rate: upRate }).catch(() => {});
+      // Upload. Tiny files (many of them) go into one store-only zip; the rest upload 6 at a time.
+      const innerOf = (f) => (f.path.startsWith(top + '/') ? f.path.slice(top.length + 1) : f.path);
+      const small = batch.filter((f) => f.length < SMALL_FILE);
+      const zipSmall = small.length >= ZIP_MIN_FILES;
+      const singles = zipSmall ? batch.filter((f) => f.length >= SMALL_FILE) : batch;
+      const sentBy = new Map();
+      let upRateBytes = 0, upPrevAt = Date.now(), upPrevTotal = 0;
+      const upTotal = () => doneBytes + [...sentBy.values()].reduce((x, y) => x + y, 0);
+      const upTick = setInterval(() => {
+        const cur = upTotal(), nowMs = Date.now();
+        upRateBytes = Math.max(0, Math.round((cur - upPrevTotal) / Math.max(0.5, (nowMs - upPrevAt) / 1000)));
+        upPrevTotal = cur; upPrevAt = nowMs;
+        api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + bytes), pct: total ? Math.floor(Math.min(total, doneBytes + bytes) / total * 100) : 100, uploaded_bytes: Math.min(total, cur), upload_rate: upRateBytes })
+          .then((r) => { if (r.abort) aborted = true; }).catch(() => {});
+      }, 2000);
+      try {
+        await drive.refresh();
+        if (zipSmall) {
+          const smallBytes = small.reduce((x, f) => x + f.length, 0);
+          const zipName = '_small-files' + (batches.length > 1 || (job.done_paths || []).length ? '-part' + String(bi + 1).padStart(2, '0') + '-' + Date.now().toString(36) : '') + '.zip';
+          const zipPath = path.join(WORK, job.id + '.zip');
+          const base = all.every((f) => f.path.startsWith(top + '/')) ? path.join(dir, top) : dir;
+          log('job', job.id, 'zipping', small.length, 'small files', fmtB(smallBytes));
+          await api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + bytes), pct: 100, uploaded_bytes: doneBytes, message: 'Packing ' + small.length + ' small files into ' + zipName + ' (store, no compression)' }).catch(() => {});
+          await new Promise((resolve, reject) => {
+            const z = spawn('zip', ['-0', '-q', '-X', zipPath, '-@'], { cwd: base, stdio: ['pipe', 'ignore', 'pipe'] });
+            let err = '';
+            z.stderr.on('data', (d) => { err += d; });
+            z.on('close', (c) => (c === 0 ? resolve() : reject(new Error('zip failed (' + c + '): ' + err.slice(-200)))));
+            z.stdin.end(small.map((f) => (base === dir ? f.path : innerOf(f))).join('\n') + '\n');
           });
-          doneBytes += f.length;
-          const r = await api('file-done', { job_id: job.id, path: f.path, drive_file_id: id });
-          if (r.abort) { log('job', job.id, 'aborted during upload'); return 'aborted'; }
-        } catch (e) {
-          failed++;
-          log('upload failed', priv(f.path + ' ' + e.message));
-          await api('file-done', { job_id: job.id, path: f.path, error: e.message }).catch(() => {});
-          if (e.fatal) throw e;
+          for (const f of small) fs.rmSync(path.join(dir, ...f.path.split('/')), { force: true });
+          try {
+            const zid = await drive.upload(zipPath, zipName, folderId, (sent) => sentBy.set('zip', sent));
+            sentBy.delete('zip');
+            doneBytes += smallBytes;
+            const r = await api('file-done', { job_id: job.id, paths: small.map((f) => f.path), drive_file_id: zid, note: zipName });
+            if (r.abort) aborted = true;
+          } catch (e) {
+            sentBy.delete('zip');
+            failed += small.length;
+            log('upload failed', priv(zipName + ' ' + e.message));
+            await api('file-done', { job_id: job.id, paths: small.map((f) => f.path), error: e.message }).catch(() => {});
+            if (e.fatal) throw e;
+          } finally { fs.rmSync(zipPath, { force: true }); }
         }
-      }
+        // folders first, one by one (parallel uploads must not create the same folder twice)
+        for (const f of singles) await drive.path([label, ...innerOf(f).split('/').slice(0, -1)]);
+        let next = 0;
+        const workerFn = async () => {
+          while (next < singles.length && !aborted) {
+            const f = singles[next++];
+            const abs = path.join(dir, ...f.path.split('/'));
+            const segs = innerOf(f).split('/');
+            try {
+              if (!fs.existsSync(abs)) throw new Error('file missing after download');
+              await drive.refresh();
+              const parent = await drive.path([label, ...segs.slice(0, -1)]);
+              const id = await drive.upload(abs, segs[segs.length - 1], parent, (sent) => sentBy.set(f.path, sent));
+              sentBy.delete(f.path);
+              doneBytes += f.length;
+              fs.rmSync(abs, { force: true });
+              const r = await api('file-done', { job_id: job.id, path: f.path, drive_file_id: id });
+              if (r.abort) aborted = true;
+            } catch (e) {
+              sentBy.delete(f.path);
+              failed++;
+              log('upload failed', priv(f.path + ' ' + e.message));
+              await api('file-done', { job_id: job.id, path: f.path, error: e.message }).catch(() => {});
+              if (e.fatal) throw e;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(UPLOAD_PARALLEL, singles.length) }, workerFn));
+      } finally { clearInterval(upTick); }
+      if (aborted) { log('job', job.id, 'aborted during upload'); return 'aborted'; }
       cleanDir(dir);
     }
 

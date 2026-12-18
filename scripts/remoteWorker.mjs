@@ -308,6 +308,7 @@ async function runJob(job) {
       const estMs = rate ? (bytes / rate) * 2 * 1000 : 0; // download + upload
       if (elapsed > SOFT_STOP_MS || (estMs && elapsed + estMs * 1.2 > HARD_STOP_MS)) { result = 'partial'; break; }
       log('job', job.id, 'batch', bi + 1 + '/' + batches.length, batch.length, 'files', fmtB(bytes));
+      await rep({ downloaded_bytes: doneBytes, pct: total ? Math.floor((doneBytes / total) * 100) : 0, message: 'Batch ' + (bi + 1) + '/' + batches.length + ': downloading ' + batch.length + ' file(s), ' + fmtB(bytes) }).catch(() => {});
       const t0 = Date.now();
       last = { done: 0, total: bytes, pct: 0, peers: 0, rate: 0 };
       const args = ['--dir=' + dir, ...ARIA_BASE, '--bt-save-metadata=false', '--select-file=' + batch.map((f) => f.index + 1).join(','), tp];

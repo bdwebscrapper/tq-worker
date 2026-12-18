@@ -312,11 +312,16 @@ async function runJob(job) {
       const t0 = Date.now();
       last = { done: 0, total: bytes, pct: 0, peers: 0, rate: 0 };
       const args = ['--dir=' + dir, ...ARIA_BASE, '--bt-save-metadata=false', '--select-file=' + batch.map((f) => f.index + 1).join(','), tp];
+      let prevDisk = 0, prevAt = Date.now(), diskRate = 0;
       const tick = setInterval(() => {
         const disk = dirBytes(dir);
+        const nowMs = Date.now();
+        diskRate = Math.max(0, Math.round((disk - prevDisk) / Math.max(0.5, (nowMs - prevAt) / 1000)));
+        prevDisk = disk; prevAt = nowMs;
         if (disk > last.done) last = { ...last, done: disk };
+        if (!last.rate) last = { ...last, rate: diskRate };
         rep({ downloaded_bytes: Math.min(total, doneBytes + last.done), pct: total ? Math.min(99, Math.floor(((doneBytes + last.done) / total) * 100)) : 0 }).catch((e) => log('progress error', e.message));
-      }, 5000);
+      }, 2000);
       let ar;
       try {
         ar = await runAria(args, {
@@ -339,10 +344,13 @@ async function runJob(job) {
           if (!fs.existsSync(abs)) throw new Error('file missing after download');
           await drive.refresh();
           const parent = await drive.path([label, ...segs.slice(0, -1)]);
-          let lastRep = 0;
+          let lastRep = 0, lastSent = 0;
           const id = await drive.upload(abs, segs[segs.length - 1], parent, (sent) => {
-            if (Date.now() - lastRep < 3000) return; lastRep = Date.now();
-            api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + f.length), pct: 100, uploaded_bytes: doneBytes + sent }).catch(() => {});
+            const nowMs = Date.now();
+            if (nowMs - lastRep < 2000) return;
+            const upRate = lastRep ? Math.round((sent - lastSent) / ((nowMs - lastRep) / 1000)) : 0;
+            lastRep = nowMs; lastSent = sent;
+            api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + f.length), pct: total ? Math.floor(((doneBytes + f.length) / total) * 100) : 100, uploaded_bytes: doneBytes + sent, upload_rate: upRate }).catch(() => {});
           });
           doneBytes += f.length;
           const r = await api('file-done', { job_id: job.id, path: f.path, drive_file_id: id });

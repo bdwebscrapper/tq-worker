@@ -356,7 +356,9 @@ async function runJob(job) {
 
     // PIPELINE: batch N uploads to Drive while batch N+1 downloads. Each batch has its own folder and half the disk budget.
     let doneBytes = doneBytes0, dlDone = doneBytes0, dlSeconds = 0, dlBytes = 0, failed = 0;
-    const half = process.env.BATCH_BUDGET_BYTES ? Math.floor(budget / 2) : Math.max(1 * GB, Math.floor(budget / 2));
+    // batches of at most ~4 GB (and half the disk budget): the next batch downloads while this one uploads
+    const BATCH_CAP = Number(process.env.BATCH_CAP_BYTES) || 4 * GB;
+    const half = Math.min(BATCH_CAP, process.env.BATCH_BUDGET_BYTES ? Math.floor(budget / 2) : Math.max(1 * GB, Math.floor(budget / 2)));
     const batches = planBatches(todo.filter((f) => f.length <= budget), half);
     const innerOf = (f) => (f.path.startsWith(top + '/') ? f.path.slice(top.length + 1) : f.path);
     const sentBy = new Map();
@@ -456,7 +458,7 @@ async function runJob(job) {
         const t0 = Date.now();
         last = { done: 0, total: bytes, pct: 0, peers: 0, rate: 0 };
         const args = ['--dir=' + bdir, ...ARIA_BASE, '--bt-save-metadata=false', '--select-file=' + batch.map((f) => f.index + 1).join(','), tp];
-        let prevDisk = 0, prevAt = Date.now();
+        let prevDisk = 0, prevAt = Date.now(), readoutAt = 0;
         downloading = true;
         const tick = setInterval(() => {
           const disk = dirBytes(bdir);
@@ -464,14 +466,14 @@ async function runJob(job) {
           const diskRate = Math.max(0, Math.round((disk - prevDisk) / Math.max(0.5, (nowMs - prevAt) / 1000)));
           prevDisk = disk; prevAt = nowMs;
           if (disk > last.done) last = { ...last, done: Math.min(bytes, disk) };
-          if (!last.rate) last = { ...last, rate: diskRate };
+          if (Date.now() - readoutAt > 8000) last = { ...last, rate: diskRate }; // aria2 prints nothing while stalled: show the real rate
           const up = uploading ? { uploaded_bytes: Math.min(total, upTotal()), upload_rate: upRate } : {};
           rep({ downloaded_bytes: Math.min(total, dlDone + last.done), pct: total ? Math.min(99, Math.floor(((dlDone + last.done) / total) * 100)) : 0, ...up }).catch((e) => log('progress error', e.message));
         }, 2000);
         let ar;
         try {
           ar = await runAria(args, {
-            onData: (x) => { const p = parseReadout(x); if (p) { last = { ...p, total: bytes }; peakPeers = Math.max(peakPeers, p.peers); } },
+            onData: (x) => { const p = parseReadout(x); if (p) { readoutAt = Date.now(); last = { ...p, total: bytes }; peakPeers = Math.max(peakPeers, p.peers); } },
             shouldKill: () => aborted || Date.now() - RUN_START > HARD_STOP_MS,
           });
         } finally { clearInterval(tick); downloading = false; }

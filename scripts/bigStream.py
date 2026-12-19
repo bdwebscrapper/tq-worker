@@ -50,6 +50,7 @@ def main():
     p.file_priorities = prio
     p.trackers = list(p.trackers) + TRACKERS
     p.max_connections = 500
+    p.flags |= lt.torrent_flags.sequential_download  # the front of the file must complete first so it can be uploaded
     h = ses.add_torrent(p)
     test_peer = os.environ.get('BIGSTREAM_PEER')  # tests: connect to a local seeder
 

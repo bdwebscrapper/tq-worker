@@ -558,7 +558,7 @@ export async function streamBig({ job, dir, tp, f, name, parent, drive, budget, 
   const save = () => api('stream-state', { job_id: job.id, path: f.path, session, offset, size: f.length }).then((r) => { if (r.abort) setAborted(); });
   await save();
   log('job', job.id, 'streaming big file from', fmtB(offset), 'of', fmtB(f.length));
-  const windowBytes = Math.max(512 * 1024 * 1024, Math.min(Math.floor(budget * 0.8), 40 * GB));
+  const windowBytes = Math.max(512 * 1024 * 1024, Math.min(Math.floor(budget * 0.5), 12 * GB));
   const py = spawn('python3', [fileURLToPath(new URL('./bigStream.py', import.meta.url)), tp, dir, String(f.index), String(offset), String(windowBytes)], { stdio: ['pipe', 'pipe', 'pipe'] });
   let frontier = offset, rate = 0, peers = 0, exited = false, errTail = '', buf = '';
   py.stdout.on('data', (d) => {

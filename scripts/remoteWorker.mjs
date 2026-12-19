@@ -268,12 +268,21 @@ export const EXTRA_TRACKERS = [
   'http://tracker.opentrackr.org:1337/announce', 'udp://tracker.moeking.me:6969/announce', 'udp://p4p.arenabg.com:1337/announce',
 ];
 const ARIA_SPEED = ['--bt-tracker=' + EXTRA_TRACKERS.join(','), '--bt-max-peers=0', '--bt-request-peer-speed-limit=100M', '--disk-cache=256M',
-  '--max-overall-download-limit=0', '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10', '--peer-connection-timeout=10', '--enable-peer-exchange=true'];
+  '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10'];
 const ARIA_BASE = [...ARIA_SPEED, '--seed-time=0', '--seed-ratio=0.0', '--max-upload-limit=1K', '--max-overall-upload-limit=1K', '--file-allocation=none',
   '--summary-interval=3', '--human-readable=false', '--console-log-level=warn', '--bt-stop-timeout=1800', '--enable-dht=true', '--bt-enable-lpd=true',
   '--auto-file-renaming=false', '--allow-overwrite=true'];
 
-function runAria(args, { onData, shouldKill }) {
+// If this aria2 build rejects one of the speed options, run again without them instead of failing the job
+async function runAria(args, opts) {
+  const r = await runAria1(args, opts);
+  if (r.code !== 0 && /unrecognized option/i.test(r.tail)) {
+    log('aria2 rejected an option, retrying without the speed options:', r.tail.replace(/\s+/g, ' ').slice(0, 120));
+    return runAria1(args.filter((a) => !ARIA_SPEED.includes(a)), opts);
+  }
+  return r;
+}
+function runAria1(args, { onData, shouldKill }) {
   return new Promise((resolve) => {
     const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let tail = '';

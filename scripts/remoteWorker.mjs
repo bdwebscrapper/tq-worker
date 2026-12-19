@@ -19,7 +19,7 @@ const TOKEN = String(process.env.POS_WORKER_TOKEN || '');
 const WORK = path.resolve(process.env.WORK_DIR || './work');
 const POLL_MS = Math.max(3, Number(process.env.POLL_SECONDS) || 10) * 1000;
 const IDLE_EXIT_MS = (Number(process.env.IDLE_EXIT_SECONDS) || 0) * 1000;
-const CHUNK = 16 * 1024 * 1024; // multiple of 256 KiB, as Drive requires
+const CHUNK = 128 * 1024 * 1024; // multiple of 256 KiB, as Drive requires; big chunks = fewer round trips = faster
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 // QUIET=1 (public worker repo): logs never show torrent or file names; the details stay on pos.tuqtaq.com
@@ -326,7 +326,7 @@ async function runJob(job) {
     const free = st.bavail * st.bsize;
     const smallShare = all.filter((f) => f.length < SMALL_FILE).length >= ZIP_MIN_FILES
       ? all.filter((f) => f.length < SMALL_FILE).reduce((x, f) => x + f.length, 0) / Math.max(1, total) : 0;
-    const budget = Math.max(1 * GB, Math.floor(free * (smallShare > 0.1 ? 0.45 : 0.8)) - 1 * GB);
+    const budget = Number(process.env.BATCH_BUDGET_BYTES) || Math.max(1 * GB, Math.floor(free * (smallShare > 0.1 ? 0.45 : 0.8)) - 1 * GB);
     const biggest = todo.reduce((m, f) => (f.length > m.length ? f : m), { length: 0, path: '' });
     log('job', job.id, all.length, 'files,', fmtB(total), 'total,', todo.length, 'to do, batch budget', fmtB(budget), 'of', fmtB(free), 'free');
     // files bigger than the disk budget are STREAMED (in order, uploaded and freed as they arrive) after the normal batches
@@ -345,123 +345,142 @@ async function runJob(job) {
     if (!job.folder_label) await api('folder', { job_id: job.id, folder_id: folderId, label });
     drive.cache.set((await drive.root()) + '/' + label, folderId);
 
-    let doneBytes = doneBytes0, dlSeconds = 0, dlBytes = 0, failed = 0;
-    const batches = planBatches(todo.filter((f) => f.length <= budget), budget);
-    for (let bi = 0; bi < batches.length; bi++) {
-      const batch = batches[bi];
-      const bytes = batch.reduce((s, f) => s + f.length, 0);
-      const elapsed = Date.now() - RUN_START;
-      const rate = dlBytes > 0 ? dlBytes / dlSeconds : 0;
-      const estMs = rate ? (bytes / rate) * 2 * 1000 : 0; // download + upload
-      if (elapsed > SOFT_STOP_MS || (estMs && elapsed + estMs * 1.2 > HARD_STOP_MS)) { result = 'partial'; break; }
-      log('job', job.id, 'batch', bi + 1 + '/' + batches.length, batch.length, 'files', fmtB(bytes));
-      await rep({ downloaded_bytes: doneBytes, pct: total ? Math.floor((doneBytes / total) * 100) : 0, message: 'Batch ' + (bi + 1) + '/' + batches.length + ': downloading ' + batch.length + ' file(s), ' + fmtB(bytes) }).catch(() => {});
-      const t0 = Date.now();
-      last = { done: 0, total: bytes, pct: 0, peers: 0, rate: 0 };
-      const args = ['--dir=' + dir, ...ARIA_BASE, '--bt-save-metadata=false', '--select-file=' + batch.map((f) => f.index + 1).join(','), tp];
-      let prevDisk = 0, prevAt = Date.now(), diskRate = 0;
-      const tick = setInterval(() => {
-        const disk = dirBytes(dir);
-        const nowMs = Date.now();
-        diskRate = Math.max(0, Math.round((disk - prevDisk) / Math.max(0.5, (nowMs - prevAt) / 1000)));
-        prevDisk = disk; prevAt = nowMs;
-        if (disk > last.done) last = { ...last, done: disk };
-        if (!last.rate) last = { ...last, rate: diskRate };
-        rep({ downloaded_bytes: Math.min(total, doneBytes + last.done), pct: total ? Math.min(99, Math.floor(((doneBytes + last.done) / total) * 100)) : 0 }).catch((e) => log('progress error', e.message));
-      }, 2000);
-      let ar;
+    // PIPELINE: batch N uploads to Drive while batch N+1 downloads. Each batch has its own folder and half the disk budget.
+    let doneBytes = doneBytes0, dlDone = doneBytes0, dlSeconds = 0, dlBytes = 0, failed = 0;
+    const half = process.env.BATCH_BUDGET_BYTES ? Math.floor(budget / 2) : Math.max(1 * GB, Math.floor(budget / 2));
+    const batches = planBatches(todo.filter((f) => f.length <= budget), half);
+    const innerOf = (f) => (f.path.startsWith(top + '/') ? f.path.slice(top.length + 1) : f.path);
+    const sentBy = new Map();
+    const upTotal = () => doneBytes + [...sentBy.values()].reduce((x, y) => x + y, 0);
+    let upRate = 0, upPrevAt = Date.now(), upPrevTotal = doneBytes, downloading = false, uploading = 0;
+    const upTick = setInterval(() => {
+      const cur = upTotal(), nowMs = Date.now();
+      upRate = Math.max(0, Math.round((cur - upPrevTotal) / Math.max(0.5, (nowMs - upPrevAt) / 1000)));
+      upPrevTotal = cur; upPrevAt = nowMs;
+      if (downloading || !uploading) return; // while downloading, the download tick reports both
+      api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, dlDone), pct: total ? Math.floor(Math.min(total, dlDone) / total * 100) : 100, uploaded_bytes: Math.min(total, cur), upload_rate: upRate })
+        .then((r) => { if (r.abort) aborted = true; }).catch(() => {});
+    }, 2000);
+
+    const uploadBatch = async (batch, bdir, bi) => {
+      uploading++;
       try {
-        ar = await runAria(args, {
-          onData: (x) => { const p = parseReadout(x); if (p) { last = { ...p, total: bytes }; peakPeers = Math.max(peakPeers, p.peers); } },
-          shouldKill: () => aborted || Date.now() - RUN_START > HARD_STOP_MS,
-        });
-      } finally { clearInterval(tick); }
-      if (aborted) { log('job', job.id, 'aborted by server'); return 'aborted'; }
-      if (ar.code !== 0) {
-        if (Date.now() - RUN_START > HARD_STOP_MS) { result = 'partial'; cleanDir(dir); break; }
-        throw new Error('aria2 exited with code ' + ar.code + ': ' + ar.tail.replace(/\s+/g, ' ').slice(-300));
-      }
-      dlSeconds += (Date.now() - t0) / 1000; dlBytes += bytes;
-      log('job', job.id, 'batch downloaded, torrent closed for this batch');
-      // Upload. Tiny files (many of them) go into one store-only zip; the rest upload 6 at a time.
-      const innerOf = (f) => (f.path.startsWith(top + '/') ? f.path.slice(top.length + 1) : f.path);
-      const small = batch.filter((f) => f.length < SMALL_FILE);
-      const zipSmall = small.length >= ZIP_MIN_FILES;
-      const singles = zipSmall ? batch.filter((f) => f.length >= SMALL_FILE) : batch;
-      const sentBy = new Map();
-      let upRateBytes = 0, upPrevAt = Date.now(), upPrevTotal = 0;
-      const upTotal = () => doneBytes + [...sentBy.values()].reduce((x, y) => x + y, 0);
-      const upTick = setInterval(() => {
-        const cur = upTotal(), nowMs = Date.now();
-        upRateBytes = Math.max(0, Math.round((cur - upPrevTotal) / Math.max(0.5, (nowMs - upPrevAt) / 1000)));
-        upPrevTotal = cur; upPrevAt = nowMs;
-        api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + bytes), pct: total ? Math.floor(Math.min(total, doneBytes + bytes) / total * 100) : 100, uploaded_bytes: Math.min(total, cur), upload_rate: upRateBytes })
-          .then((r) => { if (r.abort) aborted = true; }).catch(() => {});
-      }, 2000);
-      try {
+        const small = batch.filter((f) => f.length < SMALL_FILE);
+        const zipSmall = small.length >= ZIP_MIN_FILES;
+        const singles = zipSmall ? batch.filter((f) => f.length >= SMALL_FILE) : batch;
         await drive.refresh();
-        if (zipSmall) {
+        const tasks = [];
+        if (zipSmall) tasks.push(async () => {
           const smallBytes = small.reduce((x, f) => x + f.length, 0);
           const zipName = '_small-files' + (batches.length > 1 || (job.done_paths || []).length ? '-part' + String(bi + 1).padStart(2, '0') + '-' + Date.now().toString(36) : '') + '.zip';
-          const zipPath = path.join(WORK, job.id + '.zip');
-          const base = all.every((f) => f.path.startsWith(top + '/')) ? path.join(dir, top) : dir;
+          const zipPath = path.join(WORK, job.id + '-' + bi + '.zip');
+          const base = all.every((f) => f.path.startsWith(top + '/')) ? path.join(bdir, top) : bdir;
           log('job', job.id, 'zipping', small.length, 'small files', fmtB(smallBytes));
-          await api('progress', { job_id: job.id, phase: 'uploading', name: t.name, total_bytes: total, downloaded_bytes: Math.min(total, doneBytes + bytes), pct: 100, uploaded_bytes: doneBytes, message: 'Packing ' + small.length + ' small files into ' + zipName + ' (store, no compression)' }).catch(() => {});
           await new Promise((resolve, reject) => {
             const z = spawn('zip', ['-0', '-q', '-X', zipPath, '-@'], { cwd: base, stdio: ['pipe', 'ignore', 'pipe'] });
             let err = '';
             z.stderr.on('data', (d) => { err += d; });
             z.on('close', (c) => (c === 0 ? resolve() : reject(new Error('zip failed (' + c + '): ' + err.slice(-200)))));
-            z.stdin.end(small.map((f) => (base === dir ? f.path : innerOf(f))).join('\n') + '\n');
+            z.stdin.end(small.map((f) => (base === bdir ? f.path : innerOf(f))).join('\n') + '\n');
           });
-          for (const f of small) fs.rmSync(path.join(dir, ...f.path.split('/')), { force: true });
+          for (const f of small) fs.rmSync(path.join(bdir, ...f.path.split('/')), { force: true });
+          const key = 'zip' + bi;
           try {
-            const zid = await drive.upload(zipPath, zipName, folderId, (sent) => sentBy.set('zip', sent));
-            sentBy.delete('zip');
+            const zid = await drive.upload(zipPath, zipName, folderId, (sent) => sentBy.set(key, sent));
+            sentBy.delete(key);
             doneBytes += smallBytes;
             const r = await api('file-done', { job_id: job.id, paths: small.map((f) => f.path), drive_file_id: zid, note: zipName });
             if (r.abort) aborted = true;
           } catch (e) {
-            sentBy.delete('zip');
+            sentBy.delete(key);
             failed += small.length;
             log('upload failed', priv(zipName + ' ' + e.message));
             await api('file-done', { job_id: job.id, paths: small.map((f) => f.path), error: e.message }).catch(() => {});
             if (e.fatal) throw e;
           } finally { fs.rmSync(zipPath, { force: true }); }
-        }
+        });
         // folders first, one by one (parallel uploads must not create the same folder twice)
         for (const f of singles) await drive.path([label, ...innerOf(f).split('/').slice(0, -1)]);
-        let next = 0;
-        const workerFn = async () => {
-          while (next < singles.length && !aborted) {
-            const f = singles[next++];
-            const abs = path.join(dir, ...f.path.split('/'));
-            const segs = innerOf(f).split('/');
-            try {
-              if (!fs.existsSync(abs)) throw new Error('file missing after download');
-              await drive.refresh();
-              const parent = await drive.path([label, ...segs.slice(0, -1)]);
-              const id = await drive.upload(abs, segs[segs.length - 1], parent, (sent) => sentBy.set(f.path, sent));
-              sentBy.delete(f.path);
-              doneBytes += f.length;
-              fs.rmSync(abs, { force: true });
-              const r = await api('file-done', { job_id: job.id, path: f.path, drive_file_id: id });
-              if (r.abort) aborted = true;
-            } catch (e) {
-              sentBy.delete(f.path);
-              failed++;
-              log('upload failed', priv(f.path + ' ' + e.message));
-              await api('file-done', { job_id: job.id, path: f.path, error: e.message }).catch(() => {});
-              if (e.fatal) throw e;
-            }
+        for (const f of singles) tasks.push(async () => {
+          const abs = path.join(bdir, ...f.path.split('/'));
+          const segs = innerOf(f).split('/');
+          try {
+            if (!fs.existsSync(abs)) throw new Error('file missing after download');
+            await drive.refresh();
+            const parent = await drive.path([label, ...segs.slice(0, -1)]);
+            const id = await drive.upload(abs, segs[segs.length - 1], parent, (sent) => sentBy.set(f.path, sent));
+            sentBy.delete(f.path);
+            doneBytes += f.length;
+            fs.rmSync(abs, { force: true });
+            const r = await api('file-done', { job_id: job.id, path: f.path, drive_file_id: id });
+            if (r.abort) aborted = true;
+          } catch (e) {
+            sentBy.delete(f.path);
+            failed++;
+            log('upload failed', priv(f.path + ' ' + e.message));
+            await api('file-done', { job_id: job.id, path: f.path, error: e.message }).catch(() => {});
+            if (e.fatal) throw e;
           }
-        };
-        await Promise.all(Array.from({ length: Math.min(UPLOAD_PARALLEL, singles.length) }, workerFn));
-      } finally { clearInterval(upTick); }
-      if (aborted) { log('job', job.id, 'aborted during upload'); return 'aborted'; }
-      cleanDir(dir);
-    }
+        });
+        let next = 0;
+        const lane = async () => { while (next < tasks.length && !aborted) await tasks[next++](); };
+        await Promise.all(Array.from({ length: Math.min(UPLOAD_PARALLEL, tasks.length) }, lane));
+      } finally {
+        uploading--;
+        fs.rmSync(bdir, { recursive: true, force: true });
+      }
+    };
 
+    let pending = null; // the previous batch's upload
+    try {
+      for (let bi = 0; bi < batches.length; bi++) {
+        const batch = batches[bi];
+        const bytes = batch.reduce((s, f) => s + f.length, 0);
+        const elapsed = Date.now() - RUN_START;
+        const rate = dlBytes > 0 ? dlBytes / dlSeconds : 0;
+        const estMs = rate ? (bytes / rate) * 1000 : 0;
+        if (elapsed > SOFT_STOP_MS || (estMs && elapsed + estMs * 1.3 > HARD_STOP_MS)) { result = 'partial'; break; }
+        log('job', job.id, 'batch', bi + 1 + '/' + batches.length, batch.length, 'files', fmtB(bytes));
+        await rep({ downloaded_bytes: dlDone, pct: total ? Math.floor((dlDone / total) * 100) : 0, message: 'Batch ' + (bi + 1) + '/' + batches.length + ': downloading ' + batch.length + ' file(s), ' + fmtB(bytes) + (pending ? ' (previous batch uploading at the same time)' : '') }).catch(() => {});
+        const bdir = path.join(dir, 'b' + bi);
+        fs.mkdirSync(bdir, { recursive: true });
+        const t0 = Date.now();
+        last = { done: 0, total: bytes, pct: 0, peers: 0, rate: 0 };
+        const args = ['--dir=' + bdir, ...ARIA_BASE, '--bt-save-metadata=false', '--select-file=' + batch.map((f) => f.index + 1).join(','), tp];
+        let prevDisk = 0, prevAt = Date.now();
+        downloading = true;
+        const tick = setInterval(() => {
+          const disk = dirBytes(bdir);
+          const nowMs = Date.now();
+          const diskRate = Math.max(0, Math.round((disk - prevDisk) / Math.max(0.5, (nowMs - prevAt) / 1000)));
+          prevDisk = disk; prevAt = nowMs;
+          if (disk > last.done) last = { ...last, done: Math.min(bytes, disk) };
+          if (!last.rate) last = { ...last, rate: diskRate };
+          const up = uploading ? { uploaded_bytes: Math.min(total, upTotal()), upload_rate: upRate } : {};
+          rep({ downloaded_bytes: Math.min(total, dlDone + last.done), pct: total ? Math.min(99, Math.floor(((dlDone + last.done) / total) * 100)) : 0, ...up }).catch((e) => log('progress error', e.message));
+        }, 2000);
+        let ar;
+        try {
+          ar = await runAria(args, {
+            onData: (x) => { const p = parseReadout(x); if (p) { last = { ...p, total: bytes }; peakPeers = Math.max(peakPeers, p.peers); } },
+            shouldKill: () => aborted || Date.now() - RUN_START > HARD_STOP_MS,
+          });
+        } finally { clearInterval(tick); downloading = false; }
+        if (aborted) { log('job', job.id, 'aborted by server'); if (pending) await pending.catch(() => {}); return 'aborted'; }
+        if (ar.code !== 0) {
+          if (Date.now() - RUN_START > HARD_STOP_MS) { result = 'partial'; fs.rmSync(bdir, { recursive: true, force: true }); break; }
+          throw new Error('aria2 exited with code ' + ar.code + ': ' + ar.tail.replace(/\s+/g, ' ').slice(-300));
+        }
+        dlSeconds += (Date.now() - t0) / 1000; dlBytes += bytes; dlDone += bytes;
+        log('job', job.id, 'batch downloaded, torrent closed for this batch');
+        // wait for the previous upload (disk holds at most two batches), then upload this one in the background
+        if (pending) await pending;
+        pending = uploadBatch(batch, bdir, bi);
+        pending.catch(() => {});
+      }
+      if (pending) await pending;
+    } finally { clearInterval(upTick); }
+    if (aborted) { log('job', job.id, 'aborted during upload'); return 'aborted'; }
     for (const f of huge) {
       if (result === 'partial') break;
       if (Date.now() - RUN_START > SOFT_STOP_MS) { result = 'partial'; break; }
@@ -511,7 +530,7 @@ async function runJob(job) {
 // ---- one file bigger than the runner disk: libtorrent fetches it IN ORDER inside a moving window (bigStream.py), the finished front is
 // uploaded to one Drive resumable session and its disk blocks are freed (fallocate --punch-hole), so disk use stays at about one window.
 // The Drive session and offset are kept on the server (stream-state), so the next run continues where this one stopped.
-const STREAM_CHUNK = 64 * 1024 * 1024; // multiple of 256 KiB
+const STREAM_CHUNK = 256 * 1024 * 1024; // multiple of 256 KiB
 function ensureLibtorrent() {
   const ok = () => spawnSyncOk('python3', ['-c', 'import libtorrent']);
   if (ok()) return;

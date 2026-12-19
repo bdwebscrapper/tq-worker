@@ -259,7 +259,17 @@ export function planBatches(files, budget) {
   return batches;
 }
 
-const ARIA_BASE = ['--seed-time=0', '--seed-ratio=0.0', '--max-upload-limit=1K', '--max-overall-upload-limit=1K', '--file-allocation=none',
+// Free speed-ups: well-known open trackers find more peers, more connections per torrent, bigger disk cache.
+export const EXTRA_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce', 'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
+  'udp://exodus.desync.com:6969/announce', 'udp://open.demonii.com:1337/announce', 'udp://tracker.dler.org:6969/announce',
+  'udp://explodie.org:6969/announce', 'udp://tracker.openbittorrent.com:6969/announce', 'udp://tracker.tiny-vps.com:6969/announce',
+  'udp://opentracker.io:6969/announce', 'udp://tracker.qu.ax:6969/announce', 'https://tracker.tamersunion.org:443/announce',
+  'http://tracker.opentrackr.org:1337/announce', 'udp://tracker.moeking.me:6969/announce', 'udp://p4p.arenabg.com:1337/announce',
+];
+const ARIA_SPEED = ['--bt-tracker=' + EXTRA_TRACKERS.join(','), '--bt-max-peers=0', '--bt-request-peer-speed-limit=100M', '--disk-cache=256M',
+  '--max-overall-download-limit=0', '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10', '--peer-connection-timeout=10', '--enable-peer-exchange=true'];
+const ARIA_BASE = [...ARIA_SPEED, '--seed-time=0', '--seed-ratio=0.0', '--max-upload-limit=1K', '--max-overall-upload-limit=1K', '--file-allocation=none',
   '--summary-interval=3', '--human-readable=false', '--console-log-level=warn', '--bt-stop-timeout=1800', '--enable-dht=true', '--bt-enable-lpd=true',
   '--auto-file-renaming=false', '--allow-overwrite=true'];
 
@@ -285,7 +295,7 @@ async function getTorrentFile(job, dir) {
     return tp;
   }
   // magnet: fetch only the metadata first
-  const r = await runAria(['--dir=' + dir, '--bt-metadata-only=true', '--bt-save-metadata=true', '--bt-stop-timeout=600', '--enable-dht=true', '--bt-enable-lpd=true', '--seed-time=0', '--console-log-level=warn', job.source_uri], {});
+  const r = await runAria(['--dir=' + dir, '--bt-metadata-only=true', '--bt-save-metadata=true', '--bt-stop-timeout=600', ...ARIA_SPEED, '--enable-dht=true', '--bt-enable-lpd=true', '--seed-time=0', '--console-log-level=warn', job.source_uri], {});
   const meta = fs.existsSync(dir) && fs.readdirSync(dir).find((n) => /^[0-9a-f]{40}\.torrent$/i.test(n));
   if (!meta) throw new Error('Could not get the torrent metadata from peers (' + r.tail.replace(/\s+/g, ' ').slice(-200) + ')');
   fs.renameSync(path.join(dir, meta), tp);
@@ -529,7 +539,7 @@ export async function streamBig({ job, dir, tp, f, name, parent, drive, budget, 
   const save = () => api('stream-state', { job_id: job.id, path: f.path, session, offset, size: f.length }).then((r) => { if (r.abort) setAborted(); });
   await save();
   log('job', job.id, 'streaming big file from', fmtB(offset), 'of', fmtB(f.length));
-  const windowBytes = Math.max(512 * 1024 * 1024, Math.min(Math.floor(budget * 0.7), 24 * GB));
+  const windowBytes = Math.max(512 * 1024 * 1024, Math.min(Math.floor(budget * 0.8), 40 * GB));
   const py = spawn('python3', [fileURLToPath(new URL('./bigStream.py', import.meta.url)), tp, dir, String(f.index), String(offset), String(windowBytes)], { stdio: ['pipe', 'pipe', 'pipe'] });
   let frontier = offset, rate = 0, peers = 0, exited = false, errTail = '', buf = '';
   py.stdout.on('data', (d) => {

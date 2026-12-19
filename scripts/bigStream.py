@@ -13,6 +13,15 @@ import time
 
 import libtorrent as lt
 
+# well-known open trackers: more peers for free (same list as remoteWorker.mjs)
+TRACKERS = [
+    'udp://tracker.opentrackr.org:1337/announce', 'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
+    'udp://exodus.desync.com:6969/announce', 'udp://open.demonii.com:1337/announce', 'udp://tracker.dler.org:6969/announce',
+    'udp://explodie.org:6969/announce', 'udp://tracker.openbittorrent.com:6969/announce', 'udp://tracker.tiny-vps.com:6969/announce',
+    'udp://opentracker.io:6969/announce', 'udp://tracker.qu.ax:6969/announce', 'https://tracker.tamersunion.org:443/announce',
+    'http://tracker.opentrackr.org:1337/announce', 'udp://tracker.moeking.me:6969/announce', 'udp://p4p.arenabg.com:1337/announce',
+]
+
 
 def main():
     tp, save, idx, start, window = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
@@ -26,7 +35,9 @@ def main():
         'listen_interfaces': '0.0.0.0:6881,[::]:6881',
         'enable_dht': True, 'enable_lsd': True, 'enable_upnp': False, 'enable_natpmp': False,
         'upload_rate_limit': 8 * 1024,  # download only: give peers the bare minimum
-        'connections_limit': 300, 'alert_mask': 0,
+        'connections_limit': 800, 'alert_mask': 0, 'max_out_request_queue': 1500, 'request_timeout': 20,
+        'peer_connect_timeout': 7, 'connection_speed': 100, 'max_failcount': 2, 'cache_size': 16384,
+        'suggest_mode': 0, 'mixed_mode_algorithm': 0, 'announce_to_all_trackers': True, 'announce_to_all_tiers': True,
         # keep peers while the current window is complete and waiting for the upload; otherwise the swarm is lost between windows
         'close_redundant_connections': False, 'min_reconnect_time': 5,
     })
@@ -37,8 +48,9 @@ def main():
     prio = [0] * fs.num_files()
     prio[idx] = 4
     p.file_priorities = prio
+    p.trackers = list(p.trackers) + TRACKERS
+    p.max_connections = 500
     h = ses.add_torrent(p)
-    h.set_flags(lt.torrent_flags.sequential_download)
     test_peer = os.environ.get('BIGSTREAM_PEER')  # tests: connect to a local seeder
 
     state = {'uploaded': start, 'quit': False, 'ws': -1}

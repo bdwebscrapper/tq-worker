@@ -2,9 +2,6 @@
 name: t_worke
 on:
   workflow_dispatch:
-concurrency:
-  group: t_worke
-  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
